@@ -4,41 +4,14 @@
 //   - 六段秒级 cron 表达式解析（秒 分 时 日 月 周）
 //   - 本地单进程调度器，支持多任务并发
 //   - 三种重叠执行策略：skip / queue / concurrent
-//   - 可注入时间源，便于测试
+//   - 支持运行时动态注册与注销任务
+//   - 可注入时间源与日志器
 //   - 统一的错误与 panic 处理回调
-//
-// 基本用法：
-//
-//	scheduler := cron.NewScheduler(
-//		cron.WithErrorHandler(func(event cron.TaskEvent) {
-//			log.Printf("task %s error: %v", event.TaskName, event.Err)
-//		}),
-//	)
-//
-//	if err := scheduler.Register(cron.TaskConfig{
-//		Name:          "heartbeat",
-//		Expression:    "*/10 * * * * *",
-//		Location:      time.UTC,
-//		OverlapPolicy: cron.OverlapPolicySkip,
-//		Handler: func(ctx context.Context) error {
-//			// 执行任务逻辑
-//			return nil
-//		},
-//	}); err != nil {
-//		log.Fatal(err)
-//	}
-//
-//	if err := scheduler.Start(); err != nil {
-//		log.Fatal(err)
-//	}
-//
-//	// 优雅停止
-//	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-//	defer cancel()
-//	scheduler.Stop(ctx)
 package cron
 
 import (
+	"log/slog"
+
 	"github.com/modern-magic-go/cron/internal/cron"
 )
 
@@ -87,5 +60,8 @@ var (
 	WithTimeSource      = cron.WithTimeSource
 	WithErrorHandler    = cron.WithErrorHandler
 	WithPanicHandler    = cron.WithPanicHandler
+	WithLogger          = cron.WithLogger
 	GetVersionInfo      = cron.GetVersionInfo
 )
+
+type Logger = slog.Logger

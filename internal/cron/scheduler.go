@@ -3,6 +3,7 @@ package cron
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -66,6 +67,14 @@ func WithPanicHandler(handler func(TaskEvent)) Option {
 	}
 }
 
+// WithLogger 注入自定义日志器，用于记录调度器生命周期与任务执行事件。
+// 默认使用 slog.Default()。传入 nil 可静默所有日志。
+func WithLogger(logger *slog.Logger) Option {
+	return func(s *Scheduler) {
+		s.logger = logger
+	}
+}
+
 // Scheduler 提供本地单进程的秒级 cron 调度能力。
 type Scheduler struct {
 	mu           sync.RWMutex
@@ -78,6 +87,7 @@ type Scheduler struct {
 	timeSource   timeSource
 	errorHandler func(TaskEvent)
 	panicHandler func(TaskEvent)
+	logger       *slog.Logger
 }
 
 type registeredTask struct {
@@ -93,6 +103,7 @@ type registeredTask struct {
 	started       bool
 	ctx           context.Context
 	cancel        context.CancelFunc
+	loopDone      chan struct{} // 用于 Unregister 等待 loop 退出
 }
 
 // NewScheduler 创建调度器实例。
@@ -100,6 +111,7 @@ func NewScheduler(options ...Option) *Scheduler {
 	s := &Scheduler{
 		tasks:      make(map[string]*registeredTask),
 		timeSource: realTimeSource{},
+		logger:     slog.Default(),
 	}
 	for _, option := range options {
 		option(s)
@@ -107,7 +119,7 @@ func NewScheduler(options ...Option) *Scheduler {
 	return s
 }
 
-// Register 注册任务但不立即启动执行。
+// Register 注册任务。若调度器已启动，则自动启动该任务的执行循环。
 func (s *Scheduler) Register(config TaskConfig) error {
 	if config.Name == "" {
 		return fmt.Errorf("%w: task name is required", ErrInvalidTaskConfig)
@@ -142,6 +154,7 @@ func (s *Scheduler) Register(config TaskConfig) error {
 		},
 		expression: expr,
 		handler:    config.Handler,
+		loopDone:   make(chan struct{}),
 	}
 	now := s.timeSource.Now()
 	registered.lastReference = now
@@ -150,6 +163,43 @@ func (s *Scheduler) Register(config TaskConfig) error {
 		return err
 	}
 	s.tasks[config.Name] = registered
+
+	s.logInfo("task registered", "task", config.Name, "expression", config.Expression)
+
+	// 动态注册：调度器已启动时，立即启动任务循环
+	if s.started {
+		taskCtx, cancel := context.WithCancel(s.ctx)
+		registered.ctx = taskCtx
+		registered.cancel = cancel
+		registered.started = true
+		s.loops.Add(1)
+		go s.runTaskLoop(taskCtx, registered)
+		s.logInfo("task loop started", "task", config.Name)
+	}
+
+	return nil
+}
+
+// Unregister 注销指定任务。若任务正在运行，会等待当前执行结束后返回。
+func (s *Scheduler) Unregister(taskName string) error {
+	s.mu.Lock()
+	task, ok := s.tasks[taskName]
+	if !ok {
+		s.mu.Unlock()
+		return ErrTaskNotFound
+	}
+	delete(s.tasks, taskName)
+
+	// 如果任务循环已启动，取消并等待退出
+	if task.started && task.cancel != nil {
+		task.cancel()
+		s.mu.Unlock()
+		<-task.loopDone
+		s.logInfo("task unregistered", "task", taskName)
+		return nil
+	}
+	s.mu.Unlock()
+	s.logInfo("task unregistered", "task", taskName)
 	return nil
 }
 
@@ -171,6 +221,8 @@ func (s *Scheduler) Start() error {
 		go s.runTaskLoop(taskCtx, task)
 	}
 	s.mu.Unlock()
+
+	s.logInfo("scheduler started", "tasks", len(s.tasks))
 	return nil
 }
 
@@ -186,6 +238,8 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 		s.cancel()
 	}
 	s.mu.Unlock()
+
+	s.logInfo("scheduler stopping, waiting for tasks to finish")
 
 	loopsDone := make(chan struct{})
 	go func() {
@@ -203,9 +257,12 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 		select {
 		case <-ch:
 		case <-ctx.Done():
+			s.logWarn("scheduler stop timeout", "error", ctx.Err())
 			return ctx.Err()
 		}
 	}
+
+	s.logInfo("scheduler stopped")
 	return nil
 }
 
@@ -233,6 +290,7 @@ func (s *Scheduler) Tasks() []TaskInfo {
 
 func (s *Scheduler) runTaskLoop(ctx context.Context, task *registeredTask) {
 	defer s.loops.Done()
+	defer close(task.loopDone)
 	for {
 		nextRun, err := task.snapshotNextRun()
 		if err != nil {
@@ -265,12 +323,14 @@ func (s *Scheduler) dispatch(task *registeredTask, scheduledAt, firedAt time.Tim
 	case OverlapPolicySkip:
 		if task.running > 0 {
 			task.mu.Unlock()
+			s.logDebug("task skipped, previous execution still running", "task", task.info.Name)
 			return
 		}
 	case OverlapPolicyQueue:
 		if task.running > 0 {
 			task.queued++
 			task.mu.Unlock()
+			s.logDebug("task queued", "task", task.info.Name, "queue_depth", task.queued)
 			return
 		}
 	}
@@ -290,6 +350,7 @@ func (s *Scheduler) execute(task *registeredTask, scheduledAt, firedAt time.Time
 	}
 	defer func() {
 		event.FinishedAt = s.timeSource.Now().In(scheduledAt.Location())
+		duration := event.FinishedAt.Sub(event.StartedAt)
 		if recovered := recover(); recovered != nil {
 			event.Panic = &PanicInfo{
 				TaskName: task.info.Name,
@@ -297,11 +358,17 @@ func (s *Scheduler) execute(task *registeredTask, scheduledAt, firedAt time.Time
 				Stack:    debug.Stack(),
 				At:       event.FinishedAt,
 			}
+			s.logError("task panicked", "task", task.info.Name, "duration", duration, "panic", recovered)
 			if s.panicHandler != nil {
 				s.panicHandler(event)
 			}
-		} else if event.Err != nil && s.errorHandler != nil {
-			s.errorHandler(event)
+		} else if event.Err != nil {
+			s.logWarn("task finished with error", "task", task.info.Name, "duration", duration, "error", event.Err)
+			if s.errorHandler != nil {
+				s.errorHandler(event)
+			}
+		} else {
+			s.logDebug("task finished", "task", task.info.Name, "duration", duration)
 		}
 		queued := task.finishRun()
 		if queued {
@@ -347,4 +414,30 @@ func (t *registeredTask) finishRun() bool {
 		return true
 	}
 	return false
+}
+
+// 日志辅助方法
+
+func (s *Scheduler) logInfo(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Info(msg, args...)
+	}
+}
+
+func (s *Scheduler) logWarn(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Warn(msg, args...)
+	}
+}
+
+func (s *Scheduler) logError(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Error(msg, args...)
+	}
+}
+
+func (s *Scheduler) logDebug(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Debug(msg, args...)
+	}
 }

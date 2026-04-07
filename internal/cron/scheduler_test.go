@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -206,3 +207,177 @@ func TestSchedulerIsolatesErrorAndPanic(t *testing.T) {
 	require.True(t, hasError)
 	require.True(t, hasPanic)
 }
+
+func TestSchedulerDynamicRegister(t *testing.T) {
+	t.Parallel()
+
+	scheduler := NewScheduler()
+	require.NoError(t, scheduler.Start())
+
+	var count atomic.Int32
+	release := make(chan struct{})
+
+	err := scheduler.Register(TaskConfig{
+		Name:          "dynamic-task",
+		Expression:    "* * * * * *",
+		Location:      time.UTC,
+		OverlapPolicy: OverlapPolicySkip,
+		Handler: func(context.Context) error {
+			count.Add(1)
+			<-release
+			return nil
+		},
+	})
+	require.NoError(t, err)
+
+	time.Sleep(1200 * time.Millisecond)
+	require.GreaterOrEqual(t, count.Load(), int32(1))
+
+	close(release)
+	require.NoError(t, scheduler.Stop(context.Background()))
+}
+
+func TestSchedulerUnregister(t *testing.T) {
+	t.Parallel()
+
+	scheduler := NewScheduler()
+	err := scheduler.Register(TaskConfig{
+		Name:          "temp-task",
+		Expression:    "* * * * * *",
+		Location:      time.UTC,
+		OverlapPolicy: OverlapPolicySkip,
+		Handler: func(context.Context) error {
+			return nil
+		},
+	})
+	require.NoError(t, err)
+
+	nextRun, err := scheduler.NextRun("temp-task")
+	require.NoError(t, err)
+	require.False(t, nextRun.IsZero())
+
+	err = scheduler.Unregister("temp-task")
+	require.NoError(t, err)
+
+	_, err = scheduler.NextRun("temp-task")
+	require.ErrorIs(t, err, ErrTaskNotFound)
+
+	require.Len(t, scheduler.Tasks(), 0)
+}
+
+func TestSchedulerUnregisterRunningTask(t *testing.T) {
+	t.Parallel()
+
+	scheduler := NewScheduler()
+	handlerDone := make(chan struct{})
+	handlerStarted := make(chan struct{}, 1)
+
+	err := scheduler.Register(TaskConfig{
+		Name:          "long-task",
+		Expression:    "* * * * * *",
+		Location:      time.UTC,
+		OverlapPolicy: OverlapPolicySkip,
+		Handler: func(context.Context) error {
+			handlerStarted <- struct{}{}
+			<-handlerDone
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, scheduler.Start())
+
+	<-handlerStarted
+
+	err = scheduler.Unregister("long-task")
+	require.NoError(t, err)
+
+	close(handlerDone)
+
+	tasks := scheduler.Tasks()
+	for _, task := range tasks {
+		require.NotEqual(t, "long-task", task.Name)
+	}
+
+	require.NoError(t, scheduler.Stop(context.Background()))
+}
+
+func TestSchedulerUnregisterNonExistent(t *testing.T) {
+	t.Parallel()
+
+	scheduler := NewScheduler()
+	err := scheduler.Unregister("non-existent")
+	require.ErrorIs(t, err, ErrTaskNotFound)
+}
+
+func TestSchedulerWithNilLogger(t *testing.T) {
+	t.Parallel()
+
+	scheduler := NewScheduler(WithLogger(nil))
+	err := scheduler.Register(TaskConfig{
+		Name:          "silent-task",
+		Expression:    "* * * * * *",
+		Location:      time.UTC,
+		OverlapPolicy: OverlapPolicySkip,
+		Handler: func(context.Context) error {
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, scheduler.Start())
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, scheduler.Stop(context.Background()))
+}
+
+func TestSchedulerWithCustomLogger(t *testing.T) {
+	t.Parallel()
+
+	var logCount atomic.Int32
+	testLogger := slog.New(slog.NewTextHandler(nil, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+
+	scheduler := NewScheduler(WithLogger(testLogger))
+
+	var mu sync.Mutex
+	var logEntries []string
+
+	testLogger = slog.New(testHandler{
+		onEmit: func(entry string) {
+			mu.Lock()
+			defer mu.Unlock()
+			logEntries = append(logEntries, entry)
+			logCount.Add(1)
+		},
+	})
+
+	scheduler = NewScheduler(WithLogger(testLogger))
+	err := scheduler.Register(TaskConfig{
+		Name:          "logged-task",
+		Expression:    "* * * * * *",
+		Location:      time.UTC,
+		OverlapPolicy: OverlapPolicySkip,
+		Handler: func(context.Context) error {
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, scheduler.Start())
+	time.Sleep(1200 * time.Millisecond)
+	require.NoError(t, scheduler.Stop(context.Background()))
+
+	require.Greater(t, logCount.Load(), int32(0))
+}
+
+type testHandler struct {
+	onEmit func(string)
+}
+
+func (h testHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h testHandler) Handle(ctx context.Context, r slog.Record) error {
+	if h.onEmit != nil {
+		h.onEmit(r.Message)
+	}
+	return nil
+}
+func (h testHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h testHandler) WithGroup(string) slog.Handler      { return h }
